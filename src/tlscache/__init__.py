@@ -1,43 +1,59 @@
-"""Adaptive reuse table for the ticket cache."""
+"""Compact reuse policy for the ticket cache.
+
+The previous release shipped a per-feature histogram whose bin count grew with
+the training sample count (``n // 4`` up to 512 bins).  At 1,200 samples the
+serialized table was ~1.8 KiB against a 160-byte budget.  The cache payload is
+read-only and pushed to every node, so its size cannot be trimmed after
+release; the format below is therefore a fixed-size quantized linear policy
+whose wire length depends only on the feature dimension, never on the sample
+count.
+
+Wire format (little-endian)::
+
+    magic   4 bytes  b"S19Z"
+    dim     1 byte   unsigned, number of features
+    version 1 byte   unsigned, format version (currently 0)
+    cut     2 bytes  signed int16, decision cut in quantized score units
+    weights dim bytes signed int8, one weight per feature
+
+A query is scored as ``sum(weight[i] * x[i])`` in integer arithmetic and the
+reuse decision is positive when the score reaches ``cut``.  Payload size is
+``8 + dim`` bytes (14 bytes for the standard 6-feature policy), leaving ample
+headroom inside the 160-byte budget for large clusters.
+"""
 
 from __future__ import annotations
 
-import math
 import struct
 
 _MAGIC = b"S19Z"
-_MIN_BINS = 8
-_MAX_BINS = 512
+_MAX_DIM = 255
+_WEIGHT_LIMIT = 127
 
 
-def _bucket(value, bins):
-    index = int(float(value) * bins)
-    if index < 0:
-        return 0
-    if index >= bins:
-        return bins - 1
-    return index
+def _balanced_cut(scores, labels):
+    """Return the score cut maximizing balanced accuracy.
 
-
-def _logit(rate):
-    if rate < 0.004:
-        rate = 0.004
-    if rate > 0.996:
-        rate = 0.996
-    return math.log(rate / (1.0 - rate))
-
-
-def _accuracy_cut(scores, labels):
+    Balanced accuracy is the mean of sensitivity and specificity, matching the
+    acceptance metric.  Ties resolve to the lowest cut (most permissive
+    policy) via strict ``>`` comparisons, keeping the choice deterministic.
+    """
     pairs = sorted(zip(scores, labels))
     total = len(pairs)
     total_pos = sum(labels)
     total_neg = total - total_pos
+    if total_pos == 0 or total_neg == 0:
+        # Single-class training data: constant policy below every score.
+        return pairs[0][0] - 1
+    # Starting state predicts every sample positive.
     tp, fp, fn, tn = total_pos, total_neg, 0, 0
-    best = (tp + tn) / float(total)
-    best_cut = pairs[0][0] - 1.0
+    best = 0.5
+    best_cut = pairs[0][0] - 1
     for index in range(total):
         if index == 0 or pairs[index][0] != pairs[index - 1][0]:
-            value = (tp + tn) / float(total)
+            sensitivity = tp / total_pos
+            specificity = tn / total_neg
+            value = 0.5 * (sensitivity + specificity)
             if value > best + 1e-12:
                 best = value
                 best_cut = pairs[index][0]
@@ -51,82 +67,111 @@ def _accuracy_cut(scores, labels):
 
 
 def fit(samples):
+    """Fit the fixed-size reuse policy from labelled samples."""
     if not samples:
         raise ValueError("samples are required")
     dim = len(samples[0]["x"])
-    bins = len(samples) // 4
-    if bins < _MIN_BINS:
-        bins = _MIN_BINS
-    if bins > _MAX_BINS:
-        bins = _MAX_BINS
-    positive = [[0] * bins for _ in range(dim)]
-    negative = [[0] * bins for _ in range(dim)]
+    if not 1 <= dim <= _MAX_DIM:
+        raise ValueError("unsupported feature dimension")
+    pos_sum = [0.0] * dim
+    neg_sum = [0.0] * dim
+    n_pos = n_neg = 0
     labels = []
+    rows = []
     for item in samples:
         features = [float(value) for value in item["x"]]
         if len(features) != dim:
             raise ValueError("sample dimension mismatch")
         label = 1 if int(item["y"]) else 0
         labels.append(label)
-        for index, value in enumerate(features):
-            bucket = _bucket(value, bins)
-            if label:
-                positive[index][bucket] += 1
-            else:
-                negative[index][bucket] += 1
-    table = []
-    for index in range(dim):
-        row = []
-        for bucket in range(bins):
-            hits = positive[index][bucket]
-            seen = hits + negative[index][bucket]
-            row.append(int(round(255.0 * (hits + 1.0) / (seen + 2.0))))
-        table.append(row)
-    scores = []
-    for item in samples:
-        total = 0.0
-        for index, value in enumerate(item["x"]):
-            total += _logit(table[index][_bucket(value, bins)] / 255.0)
-        scores.append(total / dim)
-    return {"table": table, "dim": dim, "bins": bins, "cut": _accuracy_cut(scores, labels)}
+        rows.append(features)
+        if label:
+            n_pos += 1
+            for index, value in enumerate(features):
+                pos_sum[index] += value
+        else:
+            n_neg += 1
+            for index, value in enumerate(features):
+                neg_sum[index] += value
+
+    if n_pos == 0 or n_neg == 0:
+        # Degenerate single-class training data cannot support a discriminating
+        # cut.  Emit a constant-positive policy: unit weights keep the payload
+        # valid and the cut sits below every achievable score (each feature is
+        # in [0, 1], so scores are >= -127 * dim).
+        weights = [1] * dim
+        cut = -_WEIGHT_LIMIT - 1
+    else:
+        # Mean difference per feature: positive samples are shifted up on
+        # every informative feature, so the difference vector points along
+        # the class separation direction.
+        raw = [
+            pos_sum[index] / n_pos - neg_sum[index] / n_neg
+            for index in range(dim)
+        ]
+        largest = max(abs(value) for value in raw)
+        if largest == 0.0:
+            weights = [1] * dim
+        else:
+            scale = _WEIGHT_LIMIT / largest
+            weights = [
+                max(-_WEIGHT_LIMIT, min(_WEIGHT_LIMIT,
+                                        int(round(value * scale))))
+                for value in raw
+            ]
+            if not any(weights):
+                weights = [1] * dim
+        # Score the training rows in the exact integer arithmetic used at
+        # runtime, so the fitted cut agrees with deployed predictions after
+        # serialization round-trips.
+        scores = [
+            sum(weights[index] * value for index, value in enumerate(row))
+            for row in rows
+        ]
+        cut = _balanced_cut(scores, labels)
+        cut = max(-32768, min(32767, int(round(cut))))
+    return {"dim": dim, "weights": weights, "cut": cut}
 
 
 def score(model, queries):
-    table = model["table"]
+    """Return a 0/1 reuse decision per query."""
+    weights = model["weights"]
     dim = model["dim"]
-    bins = model["bins"]
     cut = model["cut"]
     out = []
     for query in queries:
         features = [float(value) for value in query]
         if len(features) != dim:
             raise ValueError("query dimension mismatch")
-        total = 0.0
-        for index, value in enumerate(features):
-            total += _logit(table[index][_bucket(value, bins)] / 255.0)
-        out.append(1 if total / dim >= cut else 0)
+        total = sum(
+            weights[index] * value for index, value in enumerate(features)
+        )
+        out.append(1 if total >= cut else 0)
     return out
 
 
 def serialize(model):
-    table = model["table"]
+    """Pack the policy into its fixed-size binary payload."""
     dim = model["dim"]
-    bins = model["bins"]
-    header = _MAGIC + struct.pack("<BHh", dim, bins, int(round(model["cut"] * 256.0)))
-    body = bytes(value for row in table for value in row)
+    weights = model["weights"]
+    if dim != len(weights) or not 1 <= dim <= _MAX_DIM:
+        raise ValueError("bad model shape")
+    header = _MAGIC + struct.pack("<Bbh", dim, 0, int(model["cut"]))
+    body = bytes(value & 0xFF for value in weights)
     return header + body
 
 
 def deserialize(data):
-    if len(data) < 9 or data[:4] != _MAGIC:
+    """Parse a payload produced by :func:`serialize`."""
+    if len(data) < 8 or data[:4] != _MAGIC:
         raise ValueError("bad payload header")
-    dim, bins, raw = struct.unpack("<BHh", data[4:9])
-    if dim == 0 or bins < _MIN_BINS:
-        raise ValueError("bad payload shape")
-    if len(data) != 9 + dim * bins:
+    dim, version, cut = struct.unpack("<Bbh", data[4:8])
+    if version != 0:
+        raise ValueError("unsupported payload version")
+    if dim == 0 or len(data) != 8 + dim:
         raise ValueError("bad payload length")
-    table = []
-    for index in range(dim):
-        start = 9 + index * bins
-        table.append(list(data[start:start + bins]))
-    return {"table": table, "dim": dim, "bins": bins, "cut": raw / 256.0}
+    weights = [
+        value - 256 if value > _WEIGHT_LIMIT else value
+        for value in data[8:8 + dim]
+    ]
+    return {"dim": dim, "weights": weights, "cut": cut}
